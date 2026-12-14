@@ -1,12 +1,11 @@
 """Non-activating, click-through voice capture indicator for Windows."""
 import ctypes as C
 from ctypes import wintypes as W
-import math
 import queue
 import struct
 import threading
 import time
-from PIL import Image, ImageDraw, ImageFilter
+from .badge_art import WIDTH, HEIGHT, frame
 from . import logger
 
 P, I, U = C.c_void_p, C.c_int, C.c_uint
@@ -35,45 +34,6 @@ dispatch = bind(u,'DispatchMessageW',C.c_ssize_t,P)
 class Monitor(C.Structure):
     _fields_ = [('size',U), ('screen',W.RECT), ('work',W.RECT), ('flags',U)]
 
-def frame(kind, phase, t, level, width=100, height=56):
-    s = 3
-    def box(*v):
-        return tuple(round(x*s) for x in v)
-    img = Image.new('RGBA',(100*s,56*s))
-    d = ImageDraw.Draw(img)
-    d.rounded_rectangle(box(9,10,91,49),19*s,fill=(0,8,24,85))
-    img = img.filter(ImageFilter.GaussianBlur(3*s))
-    d = ImageDraw.Draw(img)
-    ink = '#10202E'
-    accent = '#57D9FF' if kind=='home' else '#60EFBB'
-    if phase=='busy': accent='#C1B1FF'
-    if phase=='done': accent='#60EFBB'
-    if phase=='empty': accent='#FFCA78'
-    d.rounded_rectangle(box(7,6,93,46),20*s,fill=ink,outline='#415565',width=2)
-    def line(points,color,w):
-        d.line([box(x,y) for x,y in points],fill=color,width=round(s*w),joint='curve')
-        for x,y in (points[0],points[-1]):
-            d.ellipse(box(x-w/2,y-w/2,x+w/2,y+w/2),fill=color)
-    d.rounded_rectangle(box(24,14,32,29),4*s,fill=accent)
-    d.arc(box(20,17,36,34),0,180,fill=accent,width=2*s)
-    line([(28,34),(28,38)],accent,2)
-    line([(24,38),(32,38)],accent,2)
-    if phase=='listen':
-        for i in range(7):
-            amp=(.5+.5*math.sin(t*16+i*2.1))
-            half=1.45+(2+level*9)*(.30+.70*amp)*[.55,.8,.9,1,.9,.8,.55][i]
-            x=49+5.2*i
-            d.rounded_rectangle(box(x-1.4,26-half,x+1.4,26+half),4,fill=accent)
-    elif phase=='busy':
-        d.ellipse(box(55,17,73,35),outline='#374057',width=2*s)
-        d.arc(box(55,17,73,35),t*410,t*410+235,fill=accent,width=3*s)
-    elif phase=='done':
-        line([(54,26),(61,32),(74,19)],accent,3)
-    else:
-        line([(57,19),(71,33)],accent,2.6)
-        line([(57,33),(71,19)],accent,2.6)
-    return img.resize((width,height),Image.Resampling.LANCZOS)
-
 class Popup:
     def __init__(self):
         # WS_EX_LAYERED | TRANSPARENT | TOOLWINDOW | NOACTIVATE | TOPMOST
@@ -92,9 +52,9 @@ class Popup:
         except Exception:
             pass
         s=max(1,dpi.value/96)
-        w,h=round(100*s),round(56*s)
+        w,h=round(WIDTH*s),round(HEIGHT*s)
         self.size=W.SIZE(w,h)
-        self.pt=W.POINT((info.work.left+info.work.right-w)//2,info.work.bottom-h-round(10*s))
+        self.pt=W.POINT((info.work.left+info.work.right-w)//2,info.work.bottom-h-round(4*s))
         self.dc=create_dc(None)
         header=struct.pack('<IiiHHIIiiII',40,w,-h,1,32,0,4*w*h,0,0,0,0)
         self.bits=P()
@@ -137,7 +97,8 @@ class Indicator:
         except Exception:
             pass
         window=None
-        token=phase=None
+        token=phase=pending=None
+        level=0.0
         while True:
             try:
                 try:
@@ -148,12 +109,24 @@ class Indicator:
                     key,source,state=event
                     if state=='listen':
                         token,kind=key,source
-                        self.level=0.
+                        self.level=level=0.
+                        pending=None
                     elif token!=key or not phase:
                         continue
-                    phase=state
-                    start=time.monotonic()
+                    # Keep a short sweep visible even for sub-200 ms recognition.
+                    # This only delays the check mark, never text insertion.
+                    if phase == 'busy' and state in ('done', 'empty'):
+                        pending=state
+                    else:
+                        phase=state
+                        start=time.monotonic()
                 elapsed=time.monotonic()-start
+                if phase == 'busy' and pending and elapsed >= .28:
+                    phase,pending=pending,None
+                    start=time.monotonic()
+                    elapsed=0.
+                if phase == 'listen':
+                    level += (self.level-level) * (.74 if self.level > level else .26)
                 if phase=='listen' and elapsed < .23:
                     continue
                 end={'done':.66,'empty':1.15,'cancel':0,'busy':45}.get(phase)
@@ -163,7 +136,7 @@ class Indicator:
                     continue
                 if not window: window=Popup()
                 alpha=min(1,(end-elapsed)/.24) if end else min(1,(elapsed-.23)/.10)
-                window.draw(kind,phase,elapsed,self.level,alpha)
+                window.draw(kind,phase,elapsed,level,alpha)
             except Exception:
                 logger.exception('Voice indicator unavailable')
                 if window: window.close()
