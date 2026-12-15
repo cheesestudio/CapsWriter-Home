@@ -5,7 +5,8 @@ import queue
 import struct
 import threading
 import time
-from .badge_art import WIDTH, HEIGHT, frame
+from .badge_art import frame
+from .badge_position import Placement
 from . import logger
 
 P, I, U = C.c_void_p, C.c_int, C.c_uint
@@ -18,8 +19,6 @@ def bind(lib, name, result, *params):
 
 create = bind(u,'CreateWindowExW',P,U,C.c_wchar_p,C.c_wchar_p,U,I,I,I,I,P,P,P,P)
 front = bind(u,'GetForegroundWindow',P)
-monitor = bind(u,'MonitorFromWindow',P,P,U)
-monitor_info = bind(u,'GetMonitorInfoW',I,P,P)
 show = bind(u,'ShowWindow',I,P,I)
 destroy = bind(u,'DestroyWindow',I,P)
 update = bind(u,'UpdateLayeredWindow',I,P,P,P,P,P,P,U,P,U)
@@ -31,30 +30,15 @@ delete_dc = bind(g,'DeleteDC',I,P)
 peek = bind(u,'PeekMessageW',I,P,P,U,U,U)
 dispatch = bind(u,'DispatchMessageW',C.c_ssize_t,P)
 
-class Monitor(C.Structure):
-    _fields_ = [('size',U), ('screen',W.RECT), ('work',W.RECT), ('flags',U)]
-
 class Popup:
-    def __init__(self):
+    def __init__(self, placement):
+        self.pt,self.size=placement.geometry()
+        w,h=self.size.cx,self.size.cy
         # WS_EX_LAYERED | TRANSPARENT | TOOLWINDOW | NOACTIVATE | TOPMOST
         self.hwnd = create(0x080800A8,'STATIC','CapsWriter · Voice',0x80000000,
                            0,0,1,1,None,None,None,None)
         if not self.hwnd:
             raise C.WinError()
-        info=Monitor()
-        info.size=C.sizeof(info)
-        mon=monitor(None,1)  # primary monitor, above the taskbar
-        if not monitor_info(mon,C.byref(info)):
-            raise C.WinError()
-        dpi=U(96)
-        try:
-            C.windll.shcore.GetDpiForMonitor(P(mon),0,C.byref(dpi),C.byref(U()))
-        except Exception:
-            pass
-        s=max(1,dpi.value/96)
-        w,h=round(WIDTH*s),round(HEIGHT*s)
-        self.size=W.SIZE(w,h)
-        self.pt=W.POINT((info.work.left+info.work.right-w)//2,info.work.bottom-h-round(4*s))
         self.dc=create_dc(None)
         header=struct.pack('<IiiHHIIiiII',40,w,-h,1,32,0,4*w*h,0,0,0,0)
         self.bits=P()
@@ -108,6 +92,10 @@ class Indicator:
                 if event:
                     key,source,state=event
                     if state=='listen':
+                        if window:
+                            window.close()
+                            window=None
+                        placement=Placement()
                         token,kind=key,source
                         self.level=level=0.
                         pending=None
@@ -134,7 +122,7 @@ class Indicator:
                     if window: window.close()
                     window=phase=None
                     continue
-                if not window: window=Popup()
+                if not window: window=Popup(placement)
                 alpha=min(1,(end-elapsed)/.24) if end else min(1,(elapsed-.23)/.10)
                 window.draw(kind,phase,elapsed,level,alpha)
             except Exception:

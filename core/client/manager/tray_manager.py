@@ -23,6 +23,8 @@ class TrayManager:
 
         try:
             from ..ui import enable_min_to_tray
+            from pystray import Menu, MenuItem
+            from ..ui.badge_position import follows_input
         except ImportError as e:
             logger.warning(f"托盘模块导入失败，跳过托盘功能: {e}")
             return
@@ -37,6 +39,12 @@ class TrayManager:
             exit_callback=self.app.stop,
             more_options=[
                 ('📋 复制结果', self._copy_last_result),
+                ('浮窗位置', Menu(
+                    MenuItem('跟随输入框（默认）', lambda: self._set_position(True),
+                             checked=lambda item: follows_input(), radio=True),
+                    MenuItem('固定在主屏任务栏上方', lambda: self._set_position(False),
+                             checked=lambda item: not follows_input(), radio=True),
+                )),
                 ('📁 日记', self._open_diary),
                 ('📝 上下文', self._add_context),
                 ('✨ 热词', self._add_hotword),
@@ -57,6 +65,15 @@ class TrayManager:
             logger.info("TrayManager: 托盘图标已卸载")
         except Exception as e:
             logger.debug(f"TrayManager: 卸载托盘时发生错误: {e}")
+
+    def _set_position(self, follow):
+        from ..ui.badge_position import save_position
+        try:
+            save_position(follow)
+        except OSError as exc:
+            logger.warning("无法保存浮窗位置: %s", exc)
+            from ..ui import toast
+            toast("未能保存浮窗位置，请检查目录权限", duration=3000)
 
     def _restart_audio(self):
         """重启音频流回调"""
