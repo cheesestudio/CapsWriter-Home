@@ -109,6 +109,8 @@ def _method(slot, name, *args):
 
 _release = C.WINFUNCTYPE(U)(2, 'Release')
 _focus = _method(8, 'GetFocusedElement', P)
+_raw_walker = _method(16, 'get_RawViewWalker', P)
+_parent = _method(3, 'GetParentElement', P, P)
 _control = _method(21, 'get_CurrentControlType', P)
 _bounds = _method(43, 'get_CurrentBoundingRectangle', P)
 _pattern = _method(14, 'GetCurrentPatternAs', I, P, P)
@@ -146,7 +148,70 @@ def _editor_caret(element):
             _release(pattern)
 
 
-def _focused_anchor(automation, native):
+def _composer_rect(field, groups, document, client, scale):
+    """Match a bottom composer with a toolbar above and a send row below."""
+    x, y, right, bottom = field
+    dx, dy, dr, db = document
+    cx, cy, cr, cb = client
+    # On mixed-DPI desktops QQ can report the wrong origin for its entire
+    # web document. Translate only when it fills the actual client area.
+    tolerance = 4 * scale
+    if (abs((dr - dx) - (cr - cx)) > tolerance or
+            abs((db - dy) - (cb - cy)) > tolerance):
+        return None
+    if right - x < 120 * scale or not (dy < y < bottom <= db):
+        return None
+    for left, top, end, base in groups:
+        if (abs(left - x) <= tolerance and abs(end - right) <= tolerance
+                and 16 * scale <= y - top <= 100 * scale
+                and 16 * scale <= base - bottom <= 120 * scale
+                and -tolerance <= db - base <= 40 * scale
+                and dx <= left < end <= dr and top >= dy):
+            return left - dx + cx, top - dy + cy, end - dx + cx, base - dy + cy
+    return None
+
+
+def _chat_anchor(automation, element, window):
+    # QQ NT exposes its editable area as nested Groups, not an Edit. Inspect
+    # only the focused branch, never enumerate messages or read text.
+    client = W.RECT()
+    if not window or not user.GetClientRect(P(window), C.byref(client)):
+        return None
+    user.MapWindowPoints(P(window), None, C.byref(client), 2)
+    scale = _scale(user.MonitorFromWindow(P(window), 2))
+    field = W.RECT()
+    _bounds(element, C.byref(field))
+    walker, node = P(), P()
+    groups = []
+    try:
+        _raw_walker(automation, C.byref(walker))
+        if not walker:
+            return None
+        for _ in range(16):
+            parent = P()
+            _parent(walker, node or element, C.byref(parent))
+            if node:
+                _release(node)
+            node = parent
+            if not node:
+                break
+            kind, r = I(), W.RECT()
+            _control(node, C.byref(kind))
+            if kind.value in (50026, 50030):
+                _bounds(node, C.byref(r))
+                if kind.value == 50030:  # Document
+                    return _composer_rect(_rect(field), groups, _rect(r), _rect(client), scale)
+                groups.append(_rect(r))
+            elif kind.value == 50032:  # Window
+                break
+    finally:
+        if node:
+            _release(node)
+        if walker:
+            _release(walker)
+
+
+def _focused_anchor(automation, native, window):
     element = P()
     try:
         _focus(automation, C.byref(element))
@@ -154,6 +219,8 @@ def _focused_anchor(automation, native):
             return None
         kind, r = I(), W.RECT()
         _control(element, C.byref(kind))
+        if kind.value == 50026:  # Group
+            return _chat_anchor(automation, element, window)
         if kind.value not in (50003, 50004, 50030):  # ComboBox, Edit, Document
             return None
         _bounds(element, C.byref(r))
@@ -183,7 +250,7 @@ def _lookup_loop():
                     cls = UUID('ff48dba4-60ef-4201-aa87-54103eef594e').bytes_le
                     iid = UUID('30cbe57d-d9d0-452a-ab13-7ac5ac4825ee').bytes_le
                     ole.CoCreateInstance(cls, None, 1, iid, C.byref(automation))
-                anchor = _focused_anchor(automation, target.anchor)
+                anchor = _focused_anchor(automation, target.anchor, target.window)
                 if anchor and target.window == user.GetForegroundWindow():
                     target.anchor = anchor
             except (OSError, ValueError, OverflowError, COMError):
